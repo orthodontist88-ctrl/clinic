@@ -1,1 +1,215 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Clinic Calendar Bridge</title>
+<style>
+  :root{--bg:#0f172a;--card:#111827;--muted:#94a3b8;--text:#e5e7eb;--accent:#22c55e;--danger:#ef4444;--border:#1f2937}
+  *{box-sizing:border-box}
+  body{margin:0;background:linear-gradient(180deg,#0b1220,#0f172a);color:var(--text);font:16px/1.6 system-ui,Segoe UI,Roboto,Arial}
+  .wrap{max-width:720px;margin:32px auto;padding:16px}
+  .card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:18px}
+  h1{font-size:20px;margin:0 0 8px}
+  .muted{color:var(--muted)}
+  .btn{display:inline-block;margin-top:12px;background:#16a34a;border:1px solid #15803d;color:#fff;padding:12px 18px;border-radius:10px;text-decoration:none}
+  .warn{background:#991b1b;border-color:#7f1d1d}
+  code{background:#0b1220;border:1px solid #243145;border-radius:6px;padding:2px 6px}
+  .center{display:flex;justify-content:center}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <h1>تهيئة الموعد…</h1>
+    <div id="msg" class="muted">يتم تجهيز الرابط المناسب لجهازك.</div>
+    <div id="actions" class="center" style="display:none;gap:10px;flex-wrap:wrap">
+      <a id="iosBtn" class="btn">أضف إلى التقويم الآن</a>
+      <a id="altBtn" class="btn warn">فتح الرابط بديلًا</a>
+    </div>
+  </div>
+  <div class="card" style="margin-top:12px">
+    <div class="muted">تلميح: يمكنك بناء QR بهذه الصيغة:
+      <div><code>https://YOURNAME.github.io/clinic/?type=15&date=2025-08-26&time=10:30 AM</code></div>
+    </div>
+  </div>
+</div>
+
+<script>
+/* ثوابت العيادة */
+const CLINIC_TZ = 'Asia/Riyadh';
+const LOC = 'https://maps.app.goo.gl/BpznwkCTXVrtpRsG7';
+const DESC = 'للتواصل واتساب: 0596608021 | WhatsApp: +966596608021';
+
+/* أدوات */
+const $ = (s)=>document.querySelector(s);
+const msg = $('#msg');
+const actions = $('#actions');
+const iosBtn = $('#iosBtn');
+const altBtn = $('#altBtn');
+
+function q(name){ return new URLSearchParams(location.search).get(name) || ''; }
+function isIOS(){
+  const ua = navigator.userAgent || navigator.vendor || window.opera;
+  return /iPad|iPhone|iPod/.test(ua) || (navigator.platform==='MacIntel' && navigator.maxTouchPoints>1);
+}
+function pad2(n){ return (''+n).padStart(2,'0'); }
+
+/* تحويل عرض 12ساعة/24ساعة إلى دقائق منذ منتصف الليل */
+function parseTimeLabel(str){
+  if(!str) return null;
+  let s = str.trim().toUpperCase();
+  // يدعم "10:30 AM" أو "10:30" (يفترض 24ساعة)
+  let ampm = null;
+  if(s.endsWith('AM') || s.endsWith('PM')){
+    ampm = s.endsWith('AM') ? 'AM' : 'PM';
+    s = s.replace(/AM|PM/,'').trim();
+  }
+  const [hh,mm] = s.split(':').map(x=>parseInt(x,10));
+  if(Number.isNaN(hh)||Number.isNaN(mm)) return null;
+  let H = hh;
+  if(ampm==='PM' && H!==12) H+=12;
+  if(ampm==='AM' && H===12) H=0;
+  return H*60+mm;
+}
+
+/* دوام العيادة (0=الأحد .. 6=السبت) */
+function getDailyWindows(dow){
+  if(dow===5) return [];                               // الجمعة
+  if(dow===6) return [[16*60, 21*60]];                 // السبت 4–9 م
+  return [ [8*60+30, 12*60+30], [16*60+30, 21*60] ];   // الأحد–الخميس
+}
+function validateWithinWindows(dateStr, startMins, duration){
+  const d = new Date(dateStr+'T00:00:00');
+  const wins = getDailyWindows(d.getDay());
+  const endM = startMins + duration;
+  for(const [s,e] of wins){ if(startMins>=s && endM<=e) return true; }
+  return false;
+}
+
+function localYmd(dateStr){ return dateStr.replaceAll('-',''); }
+function hmToStr(mins){ const h=Math.floor(mins/60), m=mins%60; return pad2(h)+pad2(m)+'00'; }
+
+/* Android: Google Calendar TEMPLATE */
+function buildAndroidUrl(summary, details, location, localStart, localEnd){
+  const base = 'https://calendar.google.com/calendar/render?action=TEMPLATE';
+  const params = '&text='+encodeURIComponent(summary)
+    + '&details='+encodeURIComponent(details)
+    + '&location='+encodeURIComponent(location)
+    + '&dates='+encodeURIComponent(localStart+'/'+localEnd)
+    + '&ctz='+encodeURIComponent(CLINIC_TZ);
+  return base + params;
+}
+
+/* iOS: نبني ICS ونطلق التحميل/الفتح */
+function foldIcs(text){
+  const out=[];
+  for(const line of text.split('\r\n')){
+    if(line.length<=73){ out.push(line); continue; }
+    let i=0;
+    while(i<line.length){
+      out.push(line.slice(i,i+73));
+      i+=73;
+      if(i<line.length) out[out.length-1]+='\r\n ';
+    }
+  }
+  return out.join('\r\n');
+}
+function toUTCStamp(d){
+  const y=d.getUTCFullYear(),m=('0'+(d.getUTCMonth()+1)).slice(-2),day=('0'+d.getUTCDate()).slice(-2);
+  const hh=('0'+d.getUTCHours()).slice(-2),mm=('0'+d.getUTCMinutes()).slice(-2),ss=('0'+d.getUTCSeconds()).slice(-2);
+  return `${y}${m}${day}T${hh}${mm}${ss}Z`;
+}
+function buildFullICS(uid, dtstampZ, localStart, localEnd, summary, description, location){
+  const lines = [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'PRODID:-//Clinic//QR Bridge//AR',
+    'CALSCALE:GREGORIAN',
+    'BEGIN:VTIMEZONE',
+    'TZID:Asia/Riyadh',
+    'X-LIC-LOCATION:Asia/Riyadh',
+    'BEGIN:STANDARD',
+    'TZOFFSETFROM:+0300',
+    'TZOFFSETTO:+0300',
+    'TZNAME:+03',
+    'DTSTART:19700101T000000',
+    'END:STANDARD',
+    'END:VTIMEZONE',
+    'BEGIN:VEVENT',
+    'UID:'+uid,
+    'DTSTAMP:'+dtstampZ,
+    'DTSTART;TZID=Asia/Riyadh:'+localStart,
+    'DTEND;TZID=Asia/Riyadh:'+localEnd,
+    'SUMMARY:'+summary,
+    'DESCRIPTION:'+description,
+    'LOCATION:'+location,
+    'BEGIN:VALARM',
+    'TRIGGER:-P1D',
+    'ACTION:DISPLAY',
+    'DESCRIPTION:Reminder',
+    'END:VALARM',
+    'END:VEVENT',
+    'END:VCALENDAR'
+  ];
+  return foldIcs(lines.join('\r\n'));
+}
+function downloadICSInSafari(icsText, filename){
+  // نصنع Blob ثم ننشئ رابط تنزيل وننقره
+  const blob = new Blob([icsText], {type:'text/calendar;charset=utf-8'});
+  const url = URL.createObjectURL(blob);
+  // محاولة: تحويل تلقائي
+  location.href = url;
+  // زر احتياطي
+  iosBtn.href = url; iosBtn.download = filename;
+  altBtn.href = url;
+  actions.style.display='flex';
+}
+
+/* التشغيل */
+(function main(){
+  const type = (q('type')||'15').trim();           // "15" أو "30"
+  const dateStr = (q('date')||'').trim();          // YYYY-MM-DD
+  const timeStr = (q('time')||'').trim();          // "10:30 AM" أو "10:30"
+  const duration = (type==='30') ? 30 : 15;
+
+  if(!dateStr || !timeStr){
+    msg.innerHTML = 'الطلب ناقص. استخدم صيغة <code>?type=15&date=2025-08-26&time=10:30 AM</code>';
+    actions.style.display='none';
+    return;
+  }
+  const startM = parseTimeLabel(timeStr);
+  if(startM===null){ msg.innerHTML='صيغة الوقت غير صحيحة.'; return; }
+  if(!validateWithinWindows(dateStr, startM, duration)){
+    msg.innerHTML='الوقت خارج الدوام. عدّل الوقت.'; return;
+  }
+
+  const ymd = localYmd(dateStr);
+  const localStart = ymd + 'T' + hmToStr(startM);
+  const localEnd   = ymd + 'T' + hmToStr(startM + duration);
+  const summary = (duration===15 ? 'جلسة متابعة – 15 دقيقة' : 'جلسة طويلة (تركيب/فك) – 30 دقيقة') + ' | عيادة تقويم الأسنان Orthodontic clinic';
+
+  if (isIOS()){
+    // iOS: توليد ICS وفتح/تنزيل
+    const uid = `clinic-${ymd}-${localStart.slice(-6)}@clinic`;
+    const dtstampZ = toUTCStamp(new Date());
+    const ics = buildFullICS(uid, dtstampZ, localStart, localEnd, summary, DESC, LOC);
+    const fname = `appointment-${ymd}-${localStart.slice(-6,-4)}${localStart.slice(-4,-2)}.ics`;
+    msg.textContent = 'iOS: يتم فتح ملف .ics لإضافته للتقويم.';
+    downloadICSInSafari(ics, fname);
+  } else {
+    // Android: تحويل مباشر إلى Google Calendar TEMPLATE (HTTPS)
+    const url = buildAndroidUrl(summary, DESC, LOC, localStart, localEnd);
+    msg.textContent = 'Android: سيتم فتح Google Calendar.';
+    location.replace(url);
+    // زر احتياطي
+    actions.style.display='flex';
+    iosBtn.style.display='none';
+    altBtn.href = url;
+    altBtn.textContent = 'فتح Google Calendar يدويًا';
+  }
+})();
+</script>
+</body>
+</html>
 
